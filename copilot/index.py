@@ -3,10 +3,15 @@ reciprocal rank fusion, then reranked with a cross-encoder. Supports metadata fi
 (ticker, fiscal year, 10-K item) and a per-user ticker allow-list for access control."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
+import threading
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 
 import faiss
 import numpy as np
@@ -58,13 +63,69 @@ def reranker():
     return CrossEncoder(config.RERANK_MODEL, max_length=512)
 
 
+def _chunks_hash(path: Path) -> str:
+    h = hashlib.sha256()
+    h.update(config.EMBED_MODEL.encode("utf-8"))
+    h.update(b"\0")
+    h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+_index_lock = threading.Lock()
+_embed_lock = threading.Lock()
+_index_cache: dict[str, HybridIndex] = {}
+
+
+def _atomic_write_npy(path: Path, arr: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
+            np.save(f.file, arr)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 class HybridIndex:
     def __init__(self, strategy: str = "semantic"):
         self.strategy = strategy
         path = config.PROCESSED / f"chunks_{strategy}.jsonl"
-        self.chunks = [json.loads(line) for line in path.open()]
+        with path.open(encoding="utf-8") as f:
+            self.chunks = [json.loads(line) for line in f]
         self.texts = [chunk_header(c) + c["text"] for c in self.chunks]
-        self.emb = self._embeddings()
+        self.emb = self._embeddings(path)
         self.hnsw = faiss.IndexHNSWFlat(self.emb.shape[1], 32, faiss.METRIC_INNER_PRODUCT)
         self.hnsw.hnsw.efSearch = 128
         self.hnsw.add(self.emb)
@@ -73,16 +134,23 @@ class HybridIndex:
         self.year = np.array([c["fiscal_year"] for c in self.chunks])
         self.item = np.array([c["item"] for c in self.chunks])
 
-    def _embeddings(self) -> np.ndarray:
+    def _embeddings(self, chunks_path: Path) -> np.ndarray:
         cache = config.PROCESSED / f"emb_{self.strategy}.npy"
-        if cache.exists():
-            emb = np.load(cache)
-            if len(emb) == len(self.chunks):
-                return emb
-        emb = embedder().encode(self.texts, normalize_embeddings=True, batch_size=64,
-                                show_progress_bar=False).astype("float32")
-        np.save(cache, emb)
-        return emb
+        hash_file = config.PROCESSED / f"emb_{self.strategy}.sha256"
+        with _embed_lock:
+            digest = _chunks_hash(chunks_path)
+            if cache.exists() and hash_file.exists() and hash_file.read_text(encoding="utf-8").strip() == digest:
+                try:
+                    emb = np.load(cache)
+                    if len(emb) == len(self.chunks):
+                        return emb
+                except (OSError, ValueError):
+                    pass
+            emb = embedder().encode(self.texts, normalize_embeddings=True, batch_size=64,
+                                    show_progress_bar=False).astype("float32")
+            _atomic_write_npy(cache, emb)
+            _atomic_write_text(hash_file, digest + "\n")
+            return emb
 
     # ---- candidate mask -------------------------------------------------------------
     def _mask(self, f: Filters, allowed: list[str] | None) -> np.ndarray | None:
@@ -156,6 +224,18 @@ class HybridIndex:
         return out
 
 
-@lru_cache(maxsize=2)
 def get_index(strategy: str = "semantic") -> HybridIndex:
-    return HybridIndex(strategy)
+    ix = _index_cache.get(strategy)
+    if ix is not None:
+        return ix
+    with _index_lock:
+        ix = _index_cache.get(strategy)
+        if ix is None:
+            ix = HybridIndex(strategy)
+            _index_cache[strategy] = ix
+        return ix
+
+
+def clear_index_cache() -> None:
+    with _index_lock:
+        _index_cache.clear()
