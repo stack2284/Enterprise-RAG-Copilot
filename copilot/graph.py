@@ -103,11 +103,7 @@ def retrieve(state: State) -> State:
 
 def run_sql(state: State) -> State:
     t0 = time.perf_counter()
-    allowed = state.get("allowed_tickers")
-    res = sql_agent.run(state["standalone"])
-    if res.ok and allowed is not None and "ticker" in res.columns:  # access control on rows
-        i = res.columns.index("ticker")
-        res.rows = [r for r in res.rows if r[i] in allowed]
+    res = sql_agent.run(state["standalone"], allowed_tickers=state.get("allowed_tickers"))
     return {"sql": res, "trace": _log(state, "sql", t0, res.tokens)}
 
 
@@ -151,14 +147,35 @@ def synthesize(state: State) -> State:
 
 # ---- numeric grounding check ----------------------------------------------------------------
 NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_CITATION = re.compile(r"\[[\dSQL,\s]+\]")
+
+
+def _spellings(x: float) -> set[str]:
+    if x == 0:
+        return {"0", "0.0", "0.00"}
+    out: set[str] = set()
+    for fmt in (".0f", ".1f", ".2f"):
+        if fmt == ".0f" and abs(x) < 1:
+            continue
+        s = f"{x:{fmt}}"
+        if float(s) != 0:
+            out.add(s)
+    if not out:
+        out.add(f"{x:g}")
+    return out
 
 
 def _variants(x: float) -> set[str]:
     """Spellings a source number can take once the model rounds or rescales it."""
-    out = set()
+    if x == 0:
+        return {"0", "0.0", "0.00"}
+    out: set[str] = set()
     for scale in (1, 1e3, 1e6, 1e9, 0.01):
-        y = x / scale
-        out |= {f"{y:.0f}", f"{y:.1f}", f"{y:.2f}"}
+        if scale > 1 and abs(x) < 0.1 * scale:
+            continue
+        if scale < 1 and abs(x) >= 1:
+            continue
+        out |= _spellings(x / scale)
     return out
 
 
@@ -171,12 +188,12 @@ def unsupported_numbers(answer: str, sources: str) -> list[str]:
         except ValueError:
             pass
     bad = []
-    for m in NUM.findall(re.sub(r"\[(\d+|SQL)\]", " ", answer)):
+    for m in NUM.findall(_CITATION.sub(" ", answer)):
         v = m.replace(",", "").rstrip(".")
         if not v or len(v) == 1 or re.fullmatch(r"20[12]\d", v):  # single digits, years
             continue
         x = float(v)
-        if not ({f"{x:.0f}", f"{x:.1f}", f"{x:.2f}"} & src):
+        if not (_spellings(x) & src):
             bad.append(m)
     return bad
 
