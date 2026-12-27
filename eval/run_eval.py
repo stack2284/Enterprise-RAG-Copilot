@@ -4,7 +4,7 @@
   python -m eval.run_eval sql         # text-to-SQL execution accuracy, first try vs with retry
   python -m eval.run_eval e2e         # full agent vs naive RAG baseline: routing, correctness,
                                       # faithfulness (LLM judge + numeric check), refusals
-Results are written to eval/results/*.json and summarised in eval/results/summary.md.
+Results are written to eval/results/*.json.
 """
 from __future__ import annotations
 
@@ -83,20 +83,24 @@ def eval_retrieval() -> dict:
 
 
 # ---- SQL execution accuracy -----------------------------------------------------------------
-def _match(a, b) -> bool:
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
-        close = lambda x, y: abs(x - y) <= 1e-3 * max(abs(x), abs(y), 1e-9)  # noqa: E731
-        return close(a, b) or close(a * 100, b) or close(a, b * 100)  # ratio vs percent
+def _match(a, b, tol: float = 1e-3) -> bool:
+    if (isinstance(a, (int, float)) and isinstance(b, (int, float))
+            and not isinstance(a, bool) and not isinstance(b, bool)):
+        close = lambda x, y: abs(x - y) <= tol * max(abs(x), abs(y), 1e-9)  # noqa: E731
+        return close(a, b) or (0 < abs(a) < 1 and close(a * 100, b))  # ratio vs percent
     return str(a).strip().lower() == str(b).strip().lower()
 
 
-def result_matches(gold_rows: list[tuple], pred_rows: list[tuple]) -> bool:
+def result_matches(gold_rows: list[tuple], pred_rows: list[tuple], tol: float = 1e-3) -> bool:
     """Gold values must appear, in order, among the predicted values (extra columns such as
     ticker or fiscal_year are fine)."""
-    pred = [v for row in pred_rows for v in row]
+    gold = [v for row in gold_rows for v in row if v is not None]
+    pred = [v for row in pred_rows for v in row if v is not None]
+    if not gold:
+        return not pred
     i = 0
-    for g in (v for row in gold_rows for v in row):
-        while i < len(pred) and not _match(g, pred[i]):
+    for g in gold:
+        while i < len(pred) and not _match(g, pred[i], tol=tol):
             i += 1
         if i == len(pred):
             return False
@@ -108,14 +112,17 @@ def eval_sql() -> dict:
     qs = [q for q in load_gold() if q["type"] == "sql"]
     con = sql_agent.connect()
     rows = []
-    for q in qs:
-        gold = con.execute(q["gold_sql"]).fetchall()
-        t0 = time.perf_counter()
-        res = sql_agent.run(q["question"])
-        ok = res.ok and result_matches(gold, res.rows)
-        rows.append({"id": q["id"], "question": q["question"], "correct": ok, "attempts": res.attempts,
-                     "sql": res.sql, "error": res.error, "seconds": time.perf_counter() - t0})
-        print(q["id"], ok, res.attempts, res.sql, flush=True)
+    try:
+        for q in qs:
+            gold = con.execute(q["gold_sql"]).fetchall()
+            t0 = time.perf_counter()
+            res = sql_agent.run(q["question"])
+            ok = res.ok and result_matches(gold, res.rows)
+            rows.append({"id": q["id"], "question": q["question"], "correct": ok, "attempts": res.attempts,
+                         "sql": res.sql, "error": res.error, "seconds": time.perf_counter() - t0})
+            print(q["id"], ok, res.attempts, res.sql, flush=True)
+    finally:
+        con.close()
     n = len(rows)
     out = {"n_questions": n,
            "execution_accuracy": sum(r["correct"] for r in rows) / n,
@@ -162,11 +169,77 @@ def judge(prompt: str, key: str) -> bool | None:
     return None if data is None or key not in data else bool(data[key])
 
 
+_SCALED_NUM = re.compile(
+    r"(?<![A-Za-z0-9.])(-?)(?:[$£€]\s*)?(\d(?:[\d,]*\d)?(?:\.\d+)?)"
+    r"(?:\s*(billion|bn|million|mn|thousand|percent)\b|(?<=\d)([bmk])\b|\s*(%))?",
+    re.I,
+)
+_FY_YEAR = re.compile(r"\bFY((?:19|20)\d{2})\b(?!\.\d)", re.I)
+_UNIT_MULT = {
+    "billion": 1e9, "bn": 1e9, "b": 1e9,
+    "million": 1e6, "mn": 1e6, "m": 1e6,
+    "thousand": 1e3, "k": 1e3,
+    "percent": 0.01, "%": 0.01,
+}
+_MONTHS = {
+    "january": "01", "jan": "01", "february": "02", "feb": "02", "march": "03", "mar": "03",
+    "april": "04", "apr": "04", "may": "05", "june": "06", "jun": "06", "july": "07", "jul": "07",
+    "august": "08", "aug": "08", "september": "09", "sep": "09", "sept": "09",
+    "october": "10", "oct": "10", "november": "11", "nov": "11", "december": "12", "dec": "12",
+}
+_MONTH_PAT = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_YM_ISO = re.compile(r"\b((?:19|20)\d{2})-(0[1-9]|1[0-2])\b")
+_YM_NAME_FIRST = re.compile(rf"\b({_MONTH_PAT})\.?[,\s]+((?:19|20)\d{{2}})\b", re.I)
+_YM_YEAR_FIRST = re.compile(rf"\b((?:19|20)\d{{2}})[,\s]+({_MONTH_PAT})\.?\b", re.I)
+
+
+def _extract_answer_tokens(answer: str, gold_vals: list) -> list[tuple]:
+    clean = re.sub(r"\s+", " ", graph._CITATION.sub(" ", answer))
+    tokens: list[tuple[int, object]] = []
+
+    for m in _SCALED_NUM.finditer(clean):
+        raw = float(m.group(1) + m.group(2).replace(",", ""))
+        unit = (m.group(3) or m.group(4) or m.group(5) or "").lower()
+        if unit:
+            tokens.append((m.start(), raw * _UNIT_MULT[unit]))
+        else:
+            tokens.append((m.start(), raw))
+
+    for m in _FY_YEAR.finditer(clean):
+        tokens.append((m.start(), float(m.group(1))))
+
+    for ticker, aliases in config.TICKERS.items():
+        for m in re.finditer(rf"\b{re.escape(ticker)}\b", clean):
+            tokens.append((m.start(), ticker))
+        for alias in aliases:
+            for m in re.finditer(rf"\b{re.escape(alias)}\b", clean, re.I):
+                tokens.append((m.start(), ticker))
+
+    for m in _YM_ISO.finditer(clean):
+        tokens.append((m.start(), f"{m.group(1)}-{m.group(2)}"))
+    for m in _YM_NAME_FIRST.finditer(clean):
+        tokens.append((m.start(), f"{m.group(2)}-{_MONTHS[m.group(1).lower()]}"))
+    for m in _YM_YEAR_FIRST.finditer(clean):
+        tokens.append((m.start(), f"{m.group(1)}-{_MONTHS[m.group(2).lower()]}"))
+
+    for g in {v for v in gold_vals if isinstance(v, str)}:
+        s = re.sub(r"\s+", " ", g).strip()
+        if not s or s in config.TICKERS or _YM_ISO.fullmatch(s):
+            continue
+        for m in re.finditer(rf"(?<!\w){re.escape(s)}(?!\w)", clean, re.I):
+            tokens.append((m.start(), g))
+
+    tokens.sort(key=lambda t: t[0])
+    return [(v,) for _, v in tokens]
+
+
 def numbers_present(answer: str, gold_rows: list[tuple]) -> bool:
-    """Every gold number appears in the answer (any rounding/scale the model might use)."""
-    nums = [v for row in gold_rows for v in row if isinstance(v, (int, float))]
-    found = {f for m in graph.NUM.findall(answer) for f in graph._variants(float(m.replace(",", "")))}
-    return all(({f"{x:.0f}", f"{x:.1f}", f"{x:.2f}"} | graph._variants(x)) & found for x in nums) if nums else True
+    """Every gold value (numeric or string) must appear, in order, in the answer."""
+    gold_vals = [v for row in gold_rows for v in row if v is not None]
+    if not gold_vals:
+        return False
+    pred_rows = _extract_answer_tokens(answer, gold_vals)
+    return result_matches(gold_rows, pred_rows, tol=0.01)
 
 
 def naive_rag(question: str) -> dict:
@@ -184,47 +257,50 @@ def eval_e2e(systems: tuple[str, ...] = ("agent", "naive_rag"), tag: str = "") -
     gold = load_gold()
     con = sql_agent.connect()
     results = {}
-    for system in systems:
-        rows = []
-        for q in gold:
-            t0 = time.perf_counter()
-            if system == "agent":
-                st = graph.ask(q["question"])
-                ans, chunks, refused = st["answer"], st.get("chunks") or [], st.get("refused", False)
-                sql = st.get("sql")
-                src = "\n\n".join(f"[{i}] {c['text']}" for i, c in enumerate(chunks, 1))
-                if sql is not None and sql.ok:  # first, so the length cap below never cuts it
-                    src = "[SQL] " + sql_agent.as_text(sql) + "\n\n" + src
-                route, tokens = st.get("llm_route", st.get("route")), sum(t["tokens"] for t in st.get("trace", []))
-                unsupported_nums = st.get("unsupported_numbers", [])
-            else:
-                st = naive_rag(q["question"])
-                ans, chunks, refused, route, tokens = st["answer"], st["chunks"], False, None, st["tokens"]
-                src = "\n\n".join(f"[{i}] {c['text']}" for i, c in enumerate(chunks, 1))
-                unsupported_nums = graph.unsupported_numbers(ans, src)
-            secs = time.perf_counter() - t0
-            refused = refused or graph.REFUSAL.lower()[:40] in ans.lower()
-            row = {"id": q["id"], "type": q["type"], "question": q["question"], "answer": ans,
-                   "route": route, "refused": refused, "seconds": secs, "tokens": tokens,
-                   "unsupported_numbers": unsupported_nums}
-            if q["type"] == "unanswerable":
-                row["correct"] = refused
-            elif refused:
-                row["correct"] = False
-            elif q["type"] == "doc":
-                row["correct"] = judge(JUDGE_CORRECT.format(q=q["question"], ref=q["answer"], ans=ans), "correct")
-            else:  # sql / hybrid: the gold figure must appear in the answer
-                row["correct"] = numbers_present(ans, con.execute(q["gold_sql"]).fetchall())
-            if not refused and q["type"] != "unanswerable":
-                row["faithful"] = judge_faithful(src[:16000], ans)
-            elif not refused:  # answered an unanswerable question
-                row["faithful"] = False
-            rows.append(row)
-            print(system, q["id"], route, row.get("correct"), row.get("faithful"), f"{secs:.1f}s", flush=True)
-        results[system] = summarize(rows)
-        results[system]["rows"] = rows
-        save(f"e2e_{system}{tag}", results[system])
-    return results
+    try:
+        for system in systems:
+            rows = []
+            for q in gold:
+                t0 = time.perf_counter()
+                if system == "agent":
+                    st = graph.ask(q["question"])
+                    ans, chunks, refused = st["answer"], st.get("chunks") or [], st.get("refused", False)
+                    sql = st.get("sql")
+                    src = "\n\n".join(f"[{i}] {c['text']}" for i, c in enumerate(chunks, 1))
+                    if sql is not None and sql.ok:  # first, so the length cap below never cuts it
+                        src = "[SQL] " + sql_agent.as_text(sql) + "\n\n" + src
+                    route, tokens = st.get("llm_route", st.get("route")), sum(t["tokens"] for t in st.get("trace", []))
+                    unsupported_nums = st.get("unsupported_numbers", [])
+                else:
+                    st = naive_rag(q["question"])
+                    ans, chunks, refused, route, tokens = st["answer"], st["chunks"], False, None, st["tokens"]
+                    src = "\n\n".join(f"[{i}] {c['text']}" for i, c in enumerate(chunks, 1))
+                    unsupported_nums = graph.unsupported_numbers(ans, src)
+                secs = time.perf_counter() - t0
+                refused = refused or graph.REFUSAL.lower()[:40] in ans.lower()
+                row = {"id": q["id"], "type": q["type"], "question": q["question"], "answer": ans,
+                       "route": route, "refused": refused, "seconds": secs, "tokens": tokens,
+                       "unsupported_numbers": unsupported_nums}
+                if q["type"] == "unanswerable":
+                    row["correct"] = refused
+                elif refused:
+                    row["correct"] = False
+                elif q["type"] == "doc":
+                    row["correct"] = judge(JUDGE_CORRECT.format(q=q["question"], ref=q["answer"], ans=ans), "correct")
+                else:  # sql / hybrid: the gold figure must appear in the answer
+                    row["correct"] = numbers_present(ans, con.execute(q["gold_sql"]).fetchall())
+                if not refused and q["type"] != "unanswerable":
+                    row["faithful"] = judge_faithful(src[:16000], ans)
+                elif not refused:  # answered an unanswerable question
+                    row["faithful"] = False
+                rows.append(row)
+                print(system, q["id"], route, row.get("correct"), row.get("faithful"), f"{secs:.1f}s", flush=True)
+            results[system] = summarize(rows)
+            results[system]["rows"] = rows
+            save(f"e2e_{system}{tag}", results[system])
+        return results
+    finally:
+        con.close()
 
 
 def summarize(rows: list[dict]) -> dict:

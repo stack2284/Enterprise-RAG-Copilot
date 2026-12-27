@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .DS_Store
+.pytest_cache/
+build/
 # downloaded or generated: rebuild with scripts/download_data.py, copilot.ingest and copilot.structured
 data/
 logs/

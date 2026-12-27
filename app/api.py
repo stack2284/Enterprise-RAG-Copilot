@@ -5,11 +5,13 @@ Access control: the X-User header picks a role from USERS; each role sees only i
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
+from typing import Literal
 
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from copilot import config, graph
 
@@ -19,12 +21,18 @@ USERS = {  # demo roles; a real deployment would read these from an identity pro
     "general-merch": ["WMT", "TGT", "COST", "BBY"],
 }
 
+_log_lock = threading.Lock()
 app = FastAPI(title="Enterprise Data Copilot")
+
+
+class HistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
 
 
 class Ask(BaseModel):
     question: str
-    history: list[dict] = []
+    history: list[HistoryMessage] = Field(default_factory=list)
     strategy: str = "semantic"
 
 
@@ -40,7 +48,8 @@ def ask(body: Ask, x_user: str = Header(default="analyst")) -> dict:
     if body.strategy not in ("semantic", "fixed"):
         raise HTTPException(400, "strategy must be 'semantic' or 'fixed'")
     t0, rid = time.perf_counter(), uuid.uuid4().hex[:12]
-    st = graph.ask(body.question, history=body.history, allowed_tickers=USERS[x_user], strategy=body.strategy)
+    history = [m.model_dump() for m in body.history]
+    st = graph.ask(body.question, history=history, allowed_tickers=USERS[x_user], strategy=body.strategy)
     sql = st.get("sql")
     resp = {
         "id": rid,
@@ -59,10 +68,11 @@ def ask(body: Ask, x_user: str = Header(default="analyst")) -> dict:
         "latency_ms": round((time.perf_counter() - t0) * 1000),
         "tokens": sum(t["tokens"] for t in st.get("trace", [])),
     }
-    config.LOG_DIR.mkdir(exist_ok=True)
-    with open(config.LOG_DIR / "requests.jsonl", "a") as f:  # observability: one line per request
-        f.write(json.dumps({"id": rid, "ts": time.time(), "user": x_user, "question": body.question,
-                            "route": resp["route"], "refused": resp["refused"], "latency_ms": resp["latency_ms"],
-                            "tokens": resp["tokens"], "trace": resp["trace"],
-                            "n_unsupported_numbers": len(resp["unsupported_numbers"])}) + "\n")
+    with _log_lock:
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(config.LOG_DIR / "requests.jsonl", "a", encoding="utf-8") as f:  # observability: one line per request
+            f.write(json.dumps({"id": rid, "ts": time.time(), "user": x_user, "question": body.question,
+                                "route": resp["route"], "refused": resp["refused"], "latency_ms": resp["latency_ms"],
+                                "tokens": resp["tokens"], "trace": resp["trace"],
+                                "n_unsupported_numbers": len(resp["unsupported_numbers"])}) + "\n")
     return resp
